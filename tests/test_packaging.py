@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT / "scripts"))
 import build_bundle as b
 import validate_bundle as v
+import publish_release as pub
 
 
 class PackagingTests(unittest.TestCase):
@@ -93,6 +94,47 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(reassembled.read_bytes(),data)
             files[0].write_bytes(b"corrupt")
             with self.assertRaises(RuntimeError): v.verify_assets(d,temp)
+
+    def test_skip_qualification_report(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            tag = "vllm-omni-test"
+            archive = d / (tag + "-x64.tar.gz")
+            archive.write_bytes(b"mock archive" * 100)
+            digest = b.sha256(archive)
+            files = b.split_archive(archive, 256)
+            manifest = {"tag": tag, "archive_sha256": digest,
+                        "assets": {f.name: b.sha256(f) for f in files}}
+            b.write_json(d / "manifest.json", manifest)
+            cmd = [sys.executable, str(ROOT / "scripts/validate_bundle.py"), str(d),
+                   "--work-dir", str(d / "work"), "--skip-qualification"]
+            subprocess.run(cmd, check=True, capture_output=True)
+            report = b.read_json(d / "qualification-report.json")
+            self.assertEqual(report["status"], "skipped")
+            self.assertIn("NOT GPU-qualified", pub.qualification_notes(report, manifest, tag, skip_qualification=True))
+            with self.assertRaises(RuntimeError):
+                pub.qualification_notes(report, manifest, tag)
+            for status in ("fail", "pass"):
+                with self.assertRaises(RuntimeError):
+                    pub.qualification_notes({**report, "status": status}, manifest, tag, skip_qualification=True)
+            with self.assertRaises(RuntimeError):
+                pub.qualification_notes({**report, "archive_sha256": "0" * 64}, manifest, tag, skip_qualification=True)
+            files[0].write_bytes(b"corrupt")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertFalse((d / "qualification-report.json").exists())
+
+    def test_passed_qualification_report(self):
+        tag = "vllm-omni-test"
+        manifest = {"archive_sha256": "a" * 64}
+        report = {"schema": 1, "status": "pass", "tag": tag,
+                  "archive_sha256": manifest["archive_sha256"],
+                  "gpu": {"arch": "gfx1151:sramecc-"},
+                  "model": "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "revision": "b" * 40}
+        self.assertIn("smoke test passed", pub.qualification_notes(report, manifest, tag))
+        for changed in ({"revision": None}, {"gpu": {"arch": "gfx1100"}}, {"tag": "other"}):
+            with self.assertRaises(RuntimeError):
+                pub.qualification_notes({**report, **changed}, manifest, tag)
 
     def test_core_mutation_detection(self):
         with tempfile.TemporaryDirectory() as t:

@@ -2,7 +2,7 @@
 """Package an exact AMD portable vLLM bundle plus the Omni Python layer.
 
 No system/active Python environment is modified. No GPU runtime is rebuilt.
-Resolution is wheel-only; publication is gated separately by GPU inference.
+Resolution is wheel-only; publication checks the archive and qualification status.
 """
 from __future__ import annotations
 
@@ -537,6 +537,35 @@ def split_archive(archive, limit):
     return parts + [count]
 
 
+def smoke_bundle(root, python_name, version, *, hosted=False):
+    sp = root / "lib" / f"python{version}" / "site-packages"
+    env = env_for(root, sp)
+    py = root / "bin" / python_name
+    if hosted:
+        # Do not initialize vLLM's GPU/platform selection on a CPU-only host.
+        # Still check the relocated interpreter, native library imports, package
+        # discovery and launcher syntax; failures remain fatal.
+        for name in ("vllm-server", "vllm-omni-server"):
+            launcher = root / "bin" / name
+            if not launcher.is_file() or not os.access(launcher, os.X_OK):
+                fail(f"Missing executable launcher: {launcher}")
+        run(["bash", "-n", root / "bin/vllm-omni-server"])
+        code = """import cv2, torch, torchaudio, importlib.metadata as m, importlib.util, sys
+from pathlib import Path
+assert Path(sys.prefix).resolve() == Path(sys.argv[1]).resolve()
+assert torch.version.hip, 'Not a ROCm PyTorch build'
+for name in ('vllm', 'vllm_omni'):
+    spec = importlib.util.find_spec(name)
+    assert spec and spec.origin and Path(spec.origin).resolve().is_relative_to(Path(sys.prefix).resolve()), name
+print(torch.__version__, torchaudio.__version__, m.version('vllm'), m.version('vllm-omni'))"""
+        run([py, "-c", code, root], env=env)
+        print("Hosted CPU relocation checks passed; GPU-dependent launcher checks deferred", flush=True)
+    else:
+        run([root / "bin/vllm-server", "--help"], env=env)
+        run([root / "bin/vllm-omni-server", "serve", "--help"], env=env)
+        run([py, "-c", "import cv2, torch, torchaudio, vllm, vllm_omni; assert torch.version.hip; print(torch.__version__, torchaudio.__version__, vllm.__version__)"], env=env)
+
+
 def build(args):
     if sys.platform != "linux" or platform.machine() != "x86_64":
         fail("Building this AMD x64 bundle requires Linux x86_64")
@@ -547,23 +576,27 @@ def build(args):
     if not args.resolve_only and (out / release_tag(p)).exists():
         fail(f"Output already exists: {out / release_tag(p)}; bump revision or choose another output")
     # ~10 GB download, ~25 GB extraction, archive + split and extra wheels.
-    if not args.resolve_only and work.stat().st_dev == out.stat().st_dev and shutil.disk_usage(work).free < 70 * 1024**3:
+    if not args.hosted_build and not args.resolve_only and work.stat().st_dev == out.stat().st_dev and shutil.disk_usage(work).free < 70 * 1024**3:
         fail("At least 70 GiB free when work and output share a filesystem")
     if shutil.disk_usage(work).free < 45 * 1024**3:
         fail("At least 45 GiB free in --work-dir is required before extracting AMD bundle")
     if not args.resolve_only and shutil.disk_usage(out).free < 25 * 1024**3:
         fail("At least 25 GiB free in --output is required for archive and split parts")
-    if args.bundle:
-        base = args.bundle.resolve()
-        if sha256(base) != a["sha256"]: fail("Local AMD archive digest does not match pins.json")
-    else:
-        base = fetch(a["url"], a["sha256"], cache, AMD_HOSTS)
     locked = read_json(args.lock) if args.lock else None
     if locked and (locked.get("schema") != 1 or locked.get("pins_sha256") != pin_identity(p)):
         fail("Lock does not match pins.json; resolve and review a new lock")
     with tempfile.TemporaryDirectory(prefix="omni-", dir=work) as t:
         tmp = Path(t)
+        if args.bundle:
+            base = args.bundle.resolve()
+            if sha256(base) != a["sha256"]: fail("Local AMD archive digest does not match pins.json")
+        else:
+            # On an ephemeral hosted runner, keep the large base download in
+            # this build's private staging directory, not the reusable cache.
+            base = fetch(a["url"], a["sha256"], tmp / "amd-download" if args.hosted_build else cache, AMD_HOSTS)
         root = extract_bundle(base, tmp / "extracted")
+        if args.hosted_build and not args.bundle:
+            base.unlink()  # only this build's private, already verified download
         py = root / "bin" / f"python{a['python']}"
         if not py.is_file(): py = root / "bin/python3"
         sp = root / "lib" / f"python{a['python']}" / "site-packages"
@@ -692,19 +725,22 @@ def build(args):
         manifest = {"schema": 1, "tag": release_tag(p), "pins": p, "lock": lock,
                     "amd_core_files_verified": len(snapshot), "dependency_check_exceptions": allowed,
                     "rewritten_entrypoints": rewritten, "packaging_source": packaging_source(),
-                    "qualification": "experimental; AMD qualifies the base only; see separate GPU validation report"}
+                    "build_smoke": "hosted-cpu" if args.hosted_build else "launcher-and-import",
+                    "qualification": "experimental; see separate qualification report; not AMD-qualified Omni"}
         write_json(root / "lemonade-omni-manifest.json", manifest)
         # Relocate before running the launchers to catch absolute build paths.
         relocated = tmp / "relocated portable bundle"
         root.rename(relocated); root = relocated
-        run([root / "bin/vllm-server", "--help"], env=env_for(root, root / "lib" / f"python{a['python']}" / "site-packages"))
-        run([root / "bin/vllm-omni-server", "serve", "--help"], env=env_for(root, root / "lib" / f"python{a['python']}" / "site-packages"))
-        run([root / "bin" / py.name, "-c", "import cv2, torch, torchaudio, vllm, vllm_omni; assert torch.version.hip; print(torch.__version__, torchaudio.__version__, vllm.__version__)"], env=env_for(root, root / "lib" / f"python{a['python']}" / "site-packages"))
+        smoke_bundle(root, py.name, a["python"], hosted=args.hosted_build)
         with tempfile.TemporaryDirectory(prefix=".package-", dir=out) as d:
             staged = Path(d) / release_tag(p); staged.mkdir()
             archive = staged / (release_tag(p) + "-x64.tar.gz")
             make_archive(root, archive)
             whole_hash = sha256(archive)
+            if args.hosted_build:
+                # The archive is complete; do not keep the extracted runtime
+                # while writing a second copy of the compressed data as parts.
+                shutil.rmtree(root)
             assets_out = split_archive(archive, 1900 * 1024**2)
             write_json(staged / "manifest.json", {**manifest, "archive_sha256": whole_hash, "assets": {x.name:sha256(x) for x in assets_out}})
             write_json(staged / "wheel-lock.json", lock)
@@ -728,10 +764,12 @@ def main():
     ap.add_argument("--resolve-only", action="store_true", help="resolve dependencies without modifying bundle or packaging")
     ap.add_argument("--write-lock", type=Path, default=ROOT / "locks/current.json")
     ap.add_argument("--print-tag", action="store_true")
+    ap.add_argument("--hosted-build", action="store_true", help="low-disk packaging and CPU-only relocation checks on a GitHub-hosted runner")
     args = ap.parse_args()
     if args.print_tag:
         print(release_tag(read_json(args.pins))); return
     if args.resolve_only and args.lock: ap.error("--resolve-only and --lock are mutually exclusive")
+    if args.hosted_build and not args.lock: ap.error("--hosted-build requires a reviewed --lock")
     if args.lock and (args.torch_index or args.torchaudio_url): ap.error("AMD dependency URLs are taken only from the lock")
     build(args)
 

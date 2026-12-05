@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify release assets and run a real ROCm TTS smoke test from a fresh extraction."""
+"""Verify release assets and optionally run a real ROCm TTS smoke test."""
 from __future__ import annotations
 
 import argparse
@@ -95,18 +95,27 @@ def main():
     ap.add_argument("--trust-remote-code", action="store_true", help="explicit opt-in for trusted model code")
     ap.add_argument("--timeout", type=int, default=1800)
     ap.add_argument("--gpu-arch", default="gfx1151", help="expected actual ROCm device architecture")
+    ap.add_argument("--skip-qualification", action="store_true", help="verify release assets without GPU inference and record skipped status")
     args = ap.parse_args()
     directory = args.bundle.resolve(); work = args.work_dir.resolve(); work.mkdir(parents=True, exist_ok=True)
     # A failed rerun must never leave an old passing report behind.
     report_path = directory / "qualification-report.json"
     report_path.unlink(missing_ok=True)
     log_path = directory / "qualification.log"
+    if args.skip_qualification and args.revision: ap.error("--revision is only used for GPU qualification")
     if args.revision and not re.fullmatch(r"[0-9a-f]{40}", args.revision): ap.error("--revision must be a full HF commit SHA")
     overrides = json.loads(args.stage_overrides)
     if not isinstance(overrides, dict): ap.error("--stage-overrides must be a JSON object")
     with tempfile.TemporaryDirectory(prefix="qualify-", dir=work) as t:
         temp = Path(t)
         manifest, archive = verify_assets(directory, temp)
+        if args.skip_qualification:
+            write_json(report_path, {"schema": 1, "status": "skipped", "tag": manifest["tag"],
+                                     "archive_sha256": manifest["archive_sha256"],
+                                     "reason": "GPU qualification explicitly skipped",
+                                     "scope": "Release asset integrity verified; no GPU inference or AMD qualification"})
+            print(f"GPU qualification skipped; archive integrity verified: {report_path}")
+            return
         root = extract_bundle(archive, temp / "fresh extraction")
         version = manifest["pins"]["amd"]["python"]
         sp = root / "lib" / f"python{version}" / "site-packages"

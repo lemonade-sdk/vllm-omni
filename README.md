@@ -30,10 +30,10 @@ HIP_VISIBLE_DEVICES=0 python3 scripts/validate_bundle.py "dist/$TAG"
 ## Release
 
 Run [Build and qualify vLLM-Omni ROCm](https://github.com/lemonade-sdk/vllm-omni/actions/workflows/release.yml)
-on `main` with `publish` enabled and a pinned Qwen3-TTS VoiceDesign model
-revision. Requires a trusted self-hosted gfx1151 runner labelled `vllm-omni`.
-The workflow publishes split archives, checksums and a qualification report
-only after the GPU smoke test passes.
+on `main` with `publish` enabled. `skip_qualification` (default: true) builds
+on GitHub-hosted Ubuntu and publishes an unqualified prerelease. Disable it
+and supply a pinned Qwen3-TTS model revision to use AMD DevLab for GPU tests.
+Both modes verify release assets and publish a qualification status report.
 
 For local publication, build from a clean commit on remote `main`, validate
 with `--revision <model-commit>`, then run:

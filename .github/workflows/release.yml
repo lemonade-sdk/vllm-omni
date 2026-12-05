@@ -3,13 +3,17 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish a prerelease after successful GPU qualification
+        description: Publish a prerelease after successful checks
         type: boolean
         default: false
+      skip_qualification:
+        description: Skip gfx1151 GPU qualification (release unqualified)
+        type: boolean
+        default: true
       model_revision:
-        description: Full commit SHA of Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+        description: Full Qwen3-TTS VoiceDesign commit SHA (only for GPU qualification)
         type: string
-        required: true
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -18,62 +22,81 @@ concurrency:
 jobs:
   build-and-test:
     if: github.ref == 'refs/heads/main'
-    # Configure a dedicated trusted GPU runner before enabling this workflow.
-    # Never run untrusted PRs on it; use an approved organization runner.
-    runs-on: [self-hosted, linux, x64, vllm-omni]
+    runs-on: ${{ fromJSON(inputs.skip_qualification && '"ubuntu-24.04"' || '["self-hosted", "Linux", "devlab-dispatch", "strix-halo"]') }}
     timeout-minutes: 240
     permissions:
       contents: write
+    env:
+      SKIP_QUALIFICATION: ${{ inputs.skip_qualification }}
+      MODEL_REVISION: ${{ inputs.model_revision }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Set job staging directory
+        run: echo "JOB_DIR=$RUNNER_TEMP/vllm-omni-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+      - name: Reclaim disk space on GitHub-hosted runner
+        if: inputs.skip_qualification
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          df -h "$RUNNER_TEMP"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift
+          sudo docker image prune -af || true
+          df -h "$RUNNER_TEMP"
       - name: Check reviewed pins and wheel lock
         run: |
           set -euo pipefail
+          if [ "$SKIP_QUALIFICATION" != true ] && ! [[ "$MODEL_REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+            echo '::error::GPU qualification requires an immutable model_revision'
+            exit 1
+          fi
           python3 -m unittest discover -s tests -v
           test -f locks/current.json
       - name: Build from reviewed lock
-        env:
-          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           mkdir -p "$JOB_DIR"
-          python3 scripts/build_bundle.py --lock locks/current.json --work-dir "$JOB_DIR/work" --output "$JOB_DIR/dist" --cache "$JOB_DIR/cache"
-      - name: Verify the actual release archive and run ROCm speech inference
+          flags=()
+          if [ "$SKIP_QUALIFICATION" = true ]; then flags+=(--hosted-build); fi
+          python3 scripts/build_bundle.py --lock locks/current.json --work-dir "$JOB_DIR/work" --output "$JOB_DIR/dist" --cache "$JOB_DIR/cache" "${flags[@]}"
+      - name: Verify release archive and record qualification status
         env:
-          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
-          MODEL_REVISION: ${{ inputs.model_revision }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HIP_VISIBLE_DEVICES: '0'
         run: |
           set -euo pipefail
           TAG=$(python3 scripts/build_bundle.py --print-tag)
-          python3 scripts/validate_bundle.py "$JOB_DIR/dist/$TAG" --work-dir "$JOB_DIR/work" --revision "$MODEL_REVISION" --gpu-arch gfx1151
+          flags=()
+          if [ "$SKIP_QUALIFICATION" = true ]; then
+            flags+=(--skip-qualification)
+          else
+            flags+=(--revision "$MODEL_REVISION" --gpu-arch gfx1151)
+          fi
+          python3 scripts/validate_bundle.py "$JOB_DIR/dist/$TAG" --work-dir "$JOB_DIR/work" "${flags[@]}"
       - name: Save build manifest and qualification results
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: packaging-reports
           path: |
-            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/manifest.json
-            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/wheel-lock.json
-            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/qualification*
+            ${{ env.JOB_DIR }}/dist/*/manifest.json
+            ${{ env.JOB_DIR }}/dist/*/wheel-lock.json
+            ${{ env.JOB_DIR }}/dist/*/qualification*
           if-no-files-found: warn
           retention-days: 7
       - name: Publish immutable prerelease
         if: success() && inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
-          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
           set -euo pipefail
           TAG=$(python3 scripts/build_bundle.py --print-tag)
-          python3 scripts/publish_release.py "$JOB_DIR/dist/$TAG" --publish
+          flags=()
+          if [ "$SKIP_QUALIFICATION" = true ]; then flags+=(--skip-qualification); fi
+          python3 scripts/publish_release.py "$JOB_DIR/dist/$TAG" --publish "${flags[@]}"
       - name: Remove only this job's staging directory
-        if: always()
-        env:
-          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
+        if: always() && env.JOB_DIR != ''
         run: |
           set -euo pipefail
           test "$JOB_DIR" = "$RUNNER_TEMP/vllm-omni-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"

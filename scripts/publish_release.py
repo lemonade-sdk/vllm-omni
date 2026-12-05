@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicitly publish a tested archive to lemonade-sdk/vllm-omni (never overwrite)."""
+"""Explicitly publish a verified archive to lemonade-sdk/vllm-omni (never overwrite)."""
 from __future__ import annotations
 
 import argparse
@@ -13,10 +13,25 @@ from build_bundle import ROOT, fail, read_json, release_tag, run, sha256
 REPO = "lemonade-sdk/vllm-omni"
 
 
+def qualification_notes(qual, manifest, tag, *, skip_qualification=False):
+    if qual.get("schema") != 1 or qual.get("tag") != tag or qual.get("archive_sha256") != manifest["archive_sha256"]:
+        fail("Missing matching qualification report")
+    if skip_qualification:
+        if qual.get("status") != "skipped":
+            fail("Explicit skip requires a matching skipped qualification report; never bypass a failed GPU test")
+        return "GPU qualification: skipped. This archive was NOT GPU-qualified; packaging and archive integrity checks only. Not AMD-qualified Omni."
+    if qual.get("status") != "pass" or qual.get("gpu", {}).get("arch", "").split(":")[0] != "gfx1151":
+        fail("Missing matching passing gfx1151 smoke report")
+    if qual.get("model") != "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign" or not re.fullmatch(r"[a-f0-9]{40}", qual.get("revision") or ""):
+        fail("Publishing requires smoke test against pinned upstream Qwen3-TTS snapshot")
+    return "GPU qualification: gfx1151 Qwen3-TTS smoke test passed. See qualification-report.json. Not AMD-qualified Omni."
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("bundle", type=Path)
     p.add_argument("--publish", action="store_true", help="actually create and publish a GitHub prerelease")
+    p.add_argument("--skip-qualification", action="store_true", help="explicitly publish a verified but GPU-unqualified prerelease")
     args = p.parse_args()
     directory = args.bundle.resolve()
     manifest = read_json(directory / "manifest.json")
@@ -26,10 +41,7 @@ def main():
     tag = release_tag(pins)
     if manifest["tag"] != tag or manifest["pins"] != pins or manifest["lock"] != lock:
         fail("Archive differs from reviewed pins and dependency lock")
-    if qual["status"] != "pass" or qual["tag"] != tag or qual["archive_sha256"] != manifest["archive_sha256"] or qual["gpu"]["arch"].split(":")[0] != "gfx1151":
-        fail("Missing matching passing gfx1151 smoke report")
-    if qual["model"] != "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign" or not re.fullmatch(r"[a-f0-9]{40}", qual.get("revision") or ""):
-        fail("Publishing requires smoke test against pinned upstream Qwen3-TTS snapshot")
+    notes = qualification_notes(qual, manifest, tag, skip_qualification=args.skip_qualification)
     commit = run(["git", "-C", ROOT, "rev-parse", "HEAD"], capture=True).strip()
     if run(["git", "-C", ROOT, "status", "--porcelain"], capture=True).strip() or manifest.get("packaging_source") != {"commit": commit, "dirty": False}:
         fail("Build from a clean committed checkout before publishing")
@@ -39,6 +51,7 @@ def main():
         if a.parent != directory or sha256(a) != manifest["assets"][a.name]: fail(f"Asset hash mismatch: {a}")
     assets += [directory / n for n in ("manifest.json", "wheel-lock.json", "SHA256SUMS", "qualification-report.json")]
     print(f"Ready: {REPO} / {tag}, {len(assets)} assets, commit {commit}")
+    print(notes)
     if not args.publish:
         print("Dry run; no GitHub changes. Pass --publish only after reviewing the archive and report.")
         return
@@ -49,7 +62,7 @@ def main():
     if not head or head[0] != commit: fail("Publish only the clean commit currently on remote main")
     if run(["git", "ls-remote", url, f"refs/tags/{tag}"], capture=True).strip(): fail("Tag already exists; bump revision")
     run(["gh", "release", "create", tag, "--repo", REPO, "--target", commit, "--draft", "--prerelease", "--title", tag,
-         "--notes", "Experimental Lemonade packaging of AMD portable vLLM plus vLLM-Omni. See the manifest and gfx1151 TTS smoke report. Not AMD-qualified Omni."])
+         "--notes", "Experimental Lemonade packaging of AMD portable vLLM plus vLLM-Omni.\n\n" + notes])
     run(["gh", "release", "upload", tag, "--repo", REPO, *assets])
     run(["gh", "release", "edit", tag, "--repo", REPO, "--draft=false", "--prerelease", "--latest=false"])
     print("Published prerelease. Existing releases and tags were not modified.")
