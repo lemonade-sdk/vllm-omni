@@ -1,0 +1,80 @@
+name: Build and qualify vLLM-Omni ROCm
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a prerelease after successful GPU qualification
+        type: boolean
+        default: false
+      model_revision:
+        description: Full commit SHA of Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: vllm-omni-release
+  cancel-in-progress: false
+jobs:
+  build-and-test:
+    if: github.ref == 'refs/heads/main'
+    # Configure a dedicated trusted GPU runner before enabling this workflow.
+    # Never run untrusted PRs on it; use an approved organization runner.
+    runs-on: [self-hosted, linux, x64, vllm-omni]
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check reviewed pins and wheel lock
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s tests -v
+          test -f locks/current.json
+      - name: Build from reviewed lock
+        env:
+          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$JOB_DIR"
+          python3 scripts/build_bundle.py --lock locks/current.json --work-dir "$JOB_DIR/work" --output "$JOB_DIR/dist" --cache "$JOB_DIR/cache"
+      - name: Verify the actual release archive and run ROCm speech inference
+        env:
+          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
+          MODEL_REVISION: ${{ inputs.model_revision }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HIP_VISIBLE_DEVICES: '0'
+        run: |
+          set -euo pipefail
+          TAG=$(python3 scripts/build_bundle.py --print-tag)
+          python3 scripts/validate_bundle.py "$JOB_DIR/dist/$TAG" --work-dir "$JOB_DIR/work" --revision "$MODEL_REVISION" --gpu-arch gfx1151
+      - name: Save build manifest and qualification results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: packaging-reports
+          path: |
+            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/manifest.json
+            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/wheel-lock.json
+            ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}/dist/*/qualification*
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Publish immutable prerelease
+        if: success() && inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          TAG=$(python3 scripts/build_bundle.py --print-tag)
+          python3 scripts/publish_release.py "$JOB_DIR/dist/$TAG" --publish
+      - name: Remove only this job's staging directory
+        if: always()
+        env:
+          JOB_DIR: ${{ runner.temp }}/vllm-omni-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          test "$JOB_DIR" = "$RUNNER_TEMP/vllm-omni-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf -- "$JOB_DIR"

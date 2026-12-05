@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "revision": 1,
+  "amd": {
+    "stem": "vllm-portable-rocm-device-all-0.32.1.dev0_g5df63a720.d20261124.rocm103-py314-x64",
+    "url": "https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/vllm/tarball/vllm-portable-rocm-device-all-0.32.1.dev0_g5df63a720.d20261124.rocm103-py314-x64.tar.gz",
+    "sha256": "f51ab7675513fca21fd0c876a0fe1935bd2865a5209098f6d23ad850d29925d4",
+    "vllm_commit_prefix": "5df63a720",
+    "python": "3.14"
+  },
+  "omni": {
+    "version": "0.32.0",
+    "source_commit": "5917730a4b02aedb44d374173cdc1b10484ccd52",
+    "wheel": "vllm_omni-0.32.0-py3-none-any.whl",
+    "sha256": "242b94e64b359d3cd6d1ebf1b9d6b43ae854a4f97c780fd5e2121dab06cb68e6",
+    "allow_unsupported_python": true,
+    "additional_requirements": ["timm", "opencv-python-headless", "peft"],
+    "omitted_requirements": {
+      "openai-whisper": "Source-only PyPI release; not required for the initial Qwen3-TTS validation target. Whisper-dependent Omni pipelines are not supported by this experimental bundle."
+    }
+  },
+  "pip_version": "26.0.1",
+  "torch_index": "https://rocm.frameworks-nightlies.amd.com/whl-multi-arch-staging/"
+}
