@@ -118,7 +118,7 @@ def repack_torch(path, out):
         for suffix in (".jws", ".p7s"):
             info.with_name(info.name + suffix).unlink(missing_ok=True)
 
-        metadata, = Path(work).glob("*/*.dist-info/METADATA")
+        metadata, = Path(work).glob("*.dist-info/METADATA")
         headers, sep, body = metadata.read_text().partition("\n\n")
         lines = []
         changed = 0
