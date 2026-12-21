@@ -24,18 +24,58 @@ from build_bundle import (
 TARGETS = ("gfx1151", "gfx942", "gfx950")
 PLUGIN = "497542d12327a67f806345438238ea702cadd824"
 STACK = {"torch", "torchvision", "torchaudio", "triton", "vllm", "amd-aiter",
-         "flash-attn", "rocm", "rocm-sdk-core", "rocm-sdk-libraries"}
+         "flash-attn", "rocm", "rocm-bootstrap", "rocm-sdk-core", "rocm-sdk-libraries"}
 DEVICES = ("rocm-sdk-device-", "amd-torch-device-", "amd-torchvision-device-")
-AMD = AMD_HOSTS | {"rocm.nightlies.amd.com"}
+NIGHTLY = "https://nightly.repo.amd.com/rocm/whl-next/"
+AMD = AMD_HOSTS | {"nightly.repo.amd.com"}
 PYPI = {"files.pythonhosted.org"}
 TAGS = set(sys_tags())
 
 
+def build_rocm_meta(out, version):
+    # TheRock publishes rocm as an sdist. Only this package may build from
+    # source on CI. Do not reuse a wheel configured for a different build host.
+    run([sys.executable, "-m", "pip", "--isolated", "wheel", "--no-cache-dir",
+         "--no-deps", "--no-build-isolation", "--no-binary=rocm", "--index-url",
+         NIGHTLY, "--wheel-dir", out, f"rocm==={version}"])
+    wheel, = out.glob("rocm-*.whl")
+    pkg = local(wheel)
+    if pkg["name"] != "rocm" or Version(pkg["version"]) != Version(version):
+        fail(f"Unexpected ROCm meta wheel: {wheel.name}")
+    return wheel
+
+
+def amd_roots(versions, target):
+    # PEP 440 ==2.8.3 also selects 2.8.3+rocm10.2... from the general
+    # framework index. Match the complete version, including any local label.
+    names = (STACK - {"rocm", "triton"}) | {"rocm-sdk-device-" + target}
+    return [f"{name}==={versions[name]}" for name in sorted(names)]
+
+
+def wheel_versions(versions, amd):
+    # The portable archive can override Torch's Triton dependency. A wheel
+    # profile must satisfy it under uv pip check without an override.
+    torch, = [i["metadata"] for i in amd if norm(i["metadata"]["name"]) == "torch"]
+    requirements = [r for r in map(Requirement, torch.get("requires_dist", []))
+                    if norm(r.name) == "triton" and (not r.marker or r.marker.evaluate())]
+    if all(versions["triton"] in r.specifier for r in requirements):
+        return versions
+    # Accept only this exact, published Torch companion for the reviewed stack.
+    companion = "3.9.0+git0a6e13e6.rocm10.3.0a20261124"
+    if (torch["version"] != "2.14.0+rocm10.3.0a20261124"
+            or versions["rocm"] != "10.3.0a20261124"
+            or versions["triton"] != "3.8.0+git669b31ac"
+            or not any(str(r.specifier) == "==" + companion for r in requirements)
+            or not all(companion in r.specifier for r in requirements)):
+        fail(f"Review Torch requirements against Triton pin: {requirements}")
+    print(f"Using Torch-required Triton wheel {companion} for this profile", flush=True)
+    return {**versions, "triton": companion}
+
+
 def resolve(tmp, index, specs, *, amd_only=False):
     report = tmp / "report.json"
-    args = ["--index-url", index, "--extra-index-url", index.rstrip("/") + "/vllm/"]
-    for suffix in ("whl-multi-arch", "whl-multi-arch-staging"):
-        args += ["--extra-index-url", f"https://rocm.nightlies.amd.com/{suffix}/"]
+    args = ["--index-url", NIGHTLY, "--extra-index-url", index.rstrip("/") + "/vllm/",
+            "--extra-index-url", index]
     if amd_only:
         args += ["--no-deps"]
     else:
@@ -124,15 +164,20 @@ def adapt(path, out, *, omni=False):
         return result
 
 
-def collect(items, tmp, out, omni_path):
+def collect(items, tmp, out, omni_path, rocm_path=None):
+    built = {"rocm": rocm_path, "vllm-omni": omni_path}
     packages = []
     for item in items:
         meta = item["metadata"]
         name = norm(meta["name"])
-        if name == "vllm-omni" and omni_path:
-            pkg = local(omni_path)
-            if pkg["sha256"] != item["download_info"]["archive_info"]["hashes"]["sha256"]:
-                fail("Resolver changed Omni")
+        if name in built:
+            path = built[name]
+            info = item["download_info"]
+            if not path or urldefrag(info["url"]).url != path.resolve().as_uri():
+                fail(f"Unexpected local wheel source for {name}")
+            pkg = local(path)
+            if pkg["sha256"] != info["archive_info"]["hashes"]["sha256"]:
+                fail(f"Resolver changed {name}")
         else:
             name, url, digest = remote(item)
             if name == "opencv-python":
@@ -165,17 +210,26 @@ def collect(items, tmp, out, omni_path):
 
 def validate(packages, target, versions, omni, gguf):
     by_name = {p["name"]: p["version"] for p in packages}
-    required = STACK | {prefix + target for prefix in DEVICES}
+    devices = {prefix + target for prefix in DEVICES}
+    required = STACK | devices
     if len(by_name) != len(packages) or required - by_name.keys():
         fail(f"Duplicate or missing wheels: {required - by_name.keys()}")
     for name, version in by_name.items():
         if name.startswith(("cuda-", "nvidia-", "cupy-cuda", "pytorch-triton")) or name in (
                 "rocm-sdk-devel", "opencv-python"):
             fail(f"Unexpected runtime dependency: {name}")
-        if "-device-" in name and not name.endswith("-device-" + target):
-            fail(f"Foreign device: {name}")
+        if "-device-" in name:
+            # Torch can require both the exact target and its shared kernel
+            # pack (e.g. gfx1151 and gfx115x). SDK packs must be target-only.
+            family = "amd-torch-device-" + target[:-1] + "x"
+            if name not in devices and name != family:
+                fail(f"Foreign device: {name}")
+            if name.startswith(("amd-torch-device-", "amd-torchvision-device-")):
+                parent = "torchvision" if name.startswith("amd-torchvision-") else "torch"
+                if Version(version) != Version(versions[parent]):
+                    fail(f"Device pin mismatch: {name}")
         if name in required and name in versions and Version(version) != Version(versions[name]):
-            fail(f"Stack pin mismatch: {name}")
+            fail(f"Stack pin mismatch: {name} {version}, expected {versions[name]}")
     for name, enabled in (("vllm-omni", omni), ("vllm-gguf-plugin", gguf)):
         if (name in by_name) != enabled:
             fail(f"Unexpected feature selection: {name}")
@@ -250,11 +304,15 @@ def build(args, tmp, out):
     versions = lock["base_versions"]
     target = args.target
     index = pins["torch_index"]
-    roots = [f"{n}=={versions[n]}" for n in sorted(STACK | {"rocm-sdk-device-" + target})]
-    amd = resolve(tmp, index, roots, amd_only=True)
-    specs = []
+    rocm = build_rocm_meta(out, versions["rocm"])
+    amd = resolve(tmp, index, amd_roots(versions, target), amd_only=True)
+    versions = wheel_versions(versions, amd)
+    amd.extend(resolve(tmp, index, ["triton===" + versions["triton"]], amd_only=True))
+    specs = [f"rocm[libraries,device-{target}] @ {rocm.resolve().as_uri()}"]
     for item in amd:
         name, url, digest = remote(item)
+        if Version(item["metadata"]["version"]) != Version(versions[name]):
+            fail(f"Unexpected AMD build for {name}: {url}")
         extra = f"[device-{target}]" if name in ("torch", "torchvision") else ""
         specs.append(f"{name}{extra} @ {url}#sha256={digest}")
     omni = None
@@ -271,7 +329,7 @@ def build(args, tmp, out):
         gguf, = [p for p in lock["dependencies"] if p["name"] == "gguf"]
         specs += [safe_url(gguf["url"], PYPI) + "#sha256=" + require_hash(gguf["sha256"]),
                   "huggingface-hub>=1.26.0"]
-    packages = collect(resolve(tmp, index, specs), tmp, out, omni)
+    packages = collect(resolve(tmp, index, specs), tmp, out, omni, rocm)
     validate(packages, target, versions, args.omni, False)
     py = install(tmp, out, packages)
     if args.gguf:

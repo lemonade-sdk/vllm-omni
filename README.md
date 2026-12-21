@@ -14,9 +14,15 @@ Choose gfx1151, gfx942 or gfx950 and independently enable Omni and GGUF.
 Start with gfx1151 and both options off. The portable workflow below is independent.
 The archive's GPU qualification does not carry over to wheels.
 
-The builder selects AMD's existing vLLM binary and pins the Torch, Triton and
-SDK versions from `locks/current.json`. Torch, torchvision and ROCm device
-wheels must match exactly one GPU. The vLLM wheel itself can contain code for
+The builder selects AMD's existing vLLM binary and uses the stack pins in
+`locks/current.json`. If the pinned Torch wheel explicitly requires Triton
+`3.9.0+git0a6e13e6.rocm10.3.0a20261124`, the wheel profile uses that exact
+build instead of the archive's Triton 3.8. This combination needs GPU testing.
+Conflicting requirements fail the build. Only the pinned `rocm` meta package
+is built from AMD's [nightly source distribution](https://nightly.repo.amd.com/rocm/whl-next/rocm/).
+Its wheel ships in the artifact. Runtime installs remain wheel-only.
+Torch, torchvision and ROCm device wheels must match one GPU, including
+any shared Torch family kernels. The vLLM wheel itself can contain code for
 multiple GPUs. No portable archive is extracted. Missing nightly wheels or
 an inconsistent dependency graph stop the build. Check the AMD indexes and
 refresh the reviewed pins and lock together if an old build is unavailable.
@@ -32,7 +38,7 @@ for each invocation.
 ```sh
 uv venv --managed-python --python 3.14 .builder
 source .builder/bin/activate
-uv pip install pip==26.0.1 wheel==0.46.3 packaging==26.0
+uv pip install pip==26.0.1 wheel==0.46.3 packaging==26.0 setuptools==80.9.0
 python -m unittest discover -s tests -p test_build_wheels.py -v
 python scripts/build_wheels.py gfx1151 --out dist/halo
 python scripts/build_wheels.py gfx950 --omni --gguf --out dist/mi350-omni-gguf

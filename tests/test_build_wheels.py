@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 from subprocess import CalledProcessError
 
@@ -17,12 +18,49 @@ class WheelTests(unittest.TestCase):
     def setUp(self):
         self.target = "gfx1151"
         self.versions = w.read_json(w.ROOT / "locks/current.json")["base_versions"]
-        self.packages = [dict(name=n, version=self.versions.get(n, "1"))
+        self.versions["amd-torch-device-gfx1151"] = self.versions["torch"]
+        self.versions["amd-torchvision-device-gfx1151"] = self.versions["torchvision"]
+        self.packages = [dict(name=n, version=self.versions[n])
                          for n in w.STACK | {d + self.target for d in w.DEVICES}]
 
     def check(self, extra=(), omni=False, gguf=False):
         w.validate(self.packages + [dict(name=n, version="1") for n in extra],
                    self.target, self.versions, omni, gguf)
+
+    def test_exact_pins(self):
+        for target in w.TARGETS:
+            roots = w.amd_roots(self.versions, target)
+            self.assertIn(f"rocm-sdk-device-{target}===" + self.versions["rocm"], roots)
+            self.assertFalse(any(spec.startswith("rocm=") for spec in roots))
+            for spec in roots:
+                req = w.Requirement(spec)
+                self.assertIn(self.versions[req.name], req.specifier)
+            flash = next(w.Requirement(s) for s in roots if s.startswith("flash-attn="))
+            self.assertNotIn("2.8.3+rocm10.2.0a20261019.0e60e39", flash.specifier)
+
+    def test_torch_family(self):
+        family = dict(name="amd-torch-device-gfx115x", version=self.versions["torch"])
+        self.packages.append(family)
+        self.check()
+        for name in ("amd-torch-device-gfx110x", "rocm-sdk-device-gfx115x"):
+            with self.assertRaises(RuntimeError):
+                self.check([name])
+        family["version"] = "2.14.0+rocm10.2"
+        with self.assertRaises(RuntimeError):
+            self.check()
+
+    def test_triton_companion_requires_exact_torch_metadata(self):
+        companion = "3.9.0+git0a6e13e6.rocm10.3.0a20261124"
+        torch = dict(name="torch", version=self.versions["torch"])
+        amd = [{"metadata": torch}]
+        self.assertEqual(w.wheel_versions(self.versions, amd), self.versions)
+        torch["requires_dist"] = ["triton==" + companion]
+        self.assertEqual(w.wheel_versions(self.versions, amd)["triton"], companion)
+        self.assertEqual(self.versions["triton"], "3.8.0+git669b31ac")
+        for spec in ("triton>=3.9", "triton==" + companion.replace("10.3", "10.2")):
+            torch["requires_dist"] = [spec]
+            with self.assertRaises(RuntimeError):
+                w.wheel_versions(self.versions, amd)
 
     def test_features(self):
         self.check()
@@ -60,7 +98,6 @@ class WheelTests(unittest.TestCase):
             w.remote(item)
 
     def test_collect(self):
-        from unittest.mock import patch
         wheel = "torch-2.14.0%2Brocm10.3.0a20261124-py3-none-any.whl"
         url = "https://rocm.frameworks-nightlies.amd.com/" + wheel
         info = dict(url=url, archive_info={"hashes": {"sha256": "b" * 64}})
@@ -89,17 +126,57 @@ class MetadataTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def fixture(self, name, headers):
-        src = self.root / (name + "-1")
-        info = src / (name + "-1.dist-info")
+    def fixture(self, name, headers, version="1"):
+        src = self.root / f"{name}-{version}"
+        info = src / f"{name}-{version}.dist-info"
         info.mkdir(parents=True)
         (info / "METADATA").write_text(
-            f"Metadata-Version: 2.2\nName: {name}\nVersion: 1\n{headers}\n\nDescription\n")
+            f"Metadata-Version: 2.2\nName: {name}\nVersion: {version}\n{headers}\n\nDescription\n")
         (info / "WHEEL").write_text(
             "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
         (src / (name + ".py")).write_text("value = 1\n")
         w.run([sys.executable, "-m", "wheel", "pack", src, "-d", self.root])
-        return self.root / (name + "-1-py3-none-any.whl")
+        return self.root / f"{name}-{version}-py3-none-any.whl"
+
+    @unittest.skipUnless(importlib.util.find_spec("setuptools") and
+                         importlib.util.find_spec("pip"), "requires builder tools")
+    def test_rocm_sdist_to_locked_wheel(self):
+        # Exercise real pip against an offline simple index containing only an sdist.
+        version = "10.3.0a20261124"
+        src = self.root / ("rocm-" + version)
+        src.mkdir()
+        (src / "setup.py").write_text(
+            f"from setuptools import setup\nsetup(name='rocm', version='{version}')\n")
+        index = self.root / "simple"
+        project = index / "rocm"
+        project.mkdir(parents=True)
+        archive = shutil.make_archive(str(project / src.name), "gztar", self.root, src.name)
+        (project / "index.html").write_text(f'<a href="{Path(archive).name}">sdist</a>')
+        with patch.object(w, "NIGHTLY", index.as_uri() + "/"):
+            wheel = w.build_rocm_meta(self.root, version)
+            items = w.resolve(self.root, index.as_uri(), [str(wheel)], amd_only=True)
+        packages = w.collect(items, self.root, self.root, None, wheel)
+        self.assertEqual(packages, [w.local(wheel)])
+        if shutil.which("uv"):
+            w.install(self.root, self.root, packages)
+        items[0]["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(RuntimeError, "Resolver changed rocm"):
+            w.collect(items, self.root, self.root, None, wheel)
+
+    @unittest.skipUnless(importlib.util.find_spec("pip"), "requires pip")
+    def test_pip_rejects_mixed_flash_build(self):
+        versions = w.read_json(w.ROOT / "locks/current.json")["base_versions"]
+        spec, = [r for r in w.amd_roots(versions, "gfx1151") if r.startswith("flash-attn=")]
+        index = self.root / "simple"
+        for root, version in ((index, "2.8.3+rocm10.2.0a20261019.0e60e39"),
+                              (index / "vllm", "2.8.3")):
+            wheel = self.fixture("flash_attn", "", version)
+            project = root / "flash-attn"
+            project.mkdir(parents=True)
+            (project / "index.html").write_text(f'<a href="{wheel.as_uri()}">wheel</a>')
+        with patch.object(w, "NIGHTLY", index.as_uri() + "/"):
+            item, = w.resolve(self.root, index.as_uri(), [spec], amd_only=True)
+        self.assertEqual(item["metadata"]["version"], "2.8.3")
 
     def test_omni(self):
         source = self.fixture("vllm_omni", "Requires-Python: <3.14,>=3.11\n"

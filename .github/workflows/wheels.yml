@@ -51,7 +51,7 @@ jobs:
           "$tools/bin/python" -m pip install uv==0.11.32
           "$tools/bin/uv" venv --managed-python --python 3.14 "$tools/builder"
           "$tools/bin/uv" pip install --python "$tools/builder/bin/python" \
-            pip==26.0.1 wheel==0.46.3 packaging==26.0
+            pip==26.0.1 wheel==0.46.3 packaging==26.0 setuptools==80.9.0
           echo "$tools/bin" >> "$GITHUB_PATH"
           echo "$tools/builder/bin" >> "$GITHUB_PATH"
       - run: python -m unittest discover -s tests -p test_build_wheels.py -v
