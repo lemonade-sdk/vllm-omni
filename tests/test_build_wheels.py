@@ -49,18 +49,21 @@ class WheelTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.check()
 
-    def test_triton_companion_requires_exact_torch_metadata(self):
-        companion = "3.9.0+git0a6e13e6.rocm10.3.0a20261124"
+    def test_triton_conflict_is_exactly_scoped(self):
         torch = dict(name="torch", version=self.versions["torch"])
         amd = [{"metadata": torch}]
-        self.assertEqual(w.wheel_versions(self.versions, amd), self.versions)
-        torch["requires_dist"] = ["triton==" + companion]
-        self.assertEqual(w.wheel_versions(self.versions, amd)["triton"], companion)
-        self.assertEqual(self.versions["triton"], "3.8.0+git669b31ac")
-        for spec in ("triton>=3.9", "triton==" + companion.replace("10.3", "10.2")):
-            torch["requires_dist"] = [spec]
+        self.assertFalse(w.torch_needs_repack(self.versions, amd))
+        torch["requires_dist"] = ["triton==" + w.TORCH_TRITON]
+        with patch.object(w, "remote", return_value=("torch", "unused", w.TORCH_SHA)):
+            self.assertTrue(w.torch_needs_repack(self.versions, amd))
+            for spec in ("triton>=3.9", "triton==" + w.TORCH_TRITON.replace("10.3", "10.2")):
+                torch["requires_dist"] = [spec]
+                with self.assertRaises(RuntimeError):
+                    w.torch_needs_repack(self.versions, amd)
+        torch["requires_dist"] = ["triton==" + w.TORCH_TRITON]
+        with patch.object(w, "remote", return_value=("torch", "unused", "0" * 64)):
             with self.assertRaises(RuntimeError):
-                w.wheel_versions(self.versions, amd)
+                w.torch_needs_repack(self.versions, amd)
 
     def test_features(self):
         self.check()
@@ -177,6 +180,26 @@ class MetadataTests(unittest.TestCase):
         with patch.object(w, "NIGHTLY", index.as_uri() + "/"):
             item, = w.resolve(self.root, index.as_uri(), [spec], amd_only=True)
         self.assertEqual(item["metadata"]["version"], "2.8.3")
+
+    def test_torch_repack_preserves_version_and_payload(self):
+        version = "2.14.0+rocm10.3.0a20261124"
+        source = self.fixture("torch", "Requires-Dist: triton==" + w.TORCH_TRITON
+                              + "\nRequires-Dist: filelock", version)
+        with patch.object(w, "TORCH_SHA", w.sha256(source)):
+            result = w.repack_torch(source, self.root)
+        self.assertEqual(w.local(result)["version"], version)
+        self.assertIn("-1lemonade-", result.name)
+        with zipfile.ZipFile(source) as original, zipfile.ZipFile(result) as rebuilt:
+            self.assertEqual(original.read("torch.py"), rebuilt.read("torch.py"))
+            meta = rebuilt.read(f"torch-{version}.dist-info/METADATA").decode()
+            self.assertIn("Requires-Dist: triton==" + w.VLLM_TRITON, meta)
+            self.assertIn("Requires-Dist: filelock", meta)
+            self.assertNotIn(w.TORCH_TRITON, meta)
+        item = {"metadata": {"name": "torch", "version": version},
+                "download_info": {"url": result.as_uri(), "archive_info": {
+                    "hashes": {"sha256": w.sha256(result)}}}}
+        self.assertEqual(w.collect([item], self.root, self.root, None,
+                                   torch_path=result), [w.local(result)])
 
     def test_omni(self):
         source = self.fixture("vllm_omni", "Requires-Python: <3.14,>=3.11\n"

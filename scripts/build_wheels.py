@@ -52,24 +52,59 @@ def amd_roots(versions, target):
     return [f"{name}==={versions[name]}" for name in sorted(names)]
 
 
-def wheel_versions(versions, amd):
-    # The portable archive can override Torch's Triton dependency. A wheel
-    # profile must satisfy it under uv pip check without an override.
-    torch, = [i["metadata"] for i in amd if norm(i["metadata"]["name"]) == "torch"]
-    requirements = [r for r in map(Requirement, torch.get("requires_dist", []))
+TORCH_TRITON = "3.9.0+git0a6e13e6.rocm10.3.0a20261124"
+VLLM_TRITON = "3.8.0+git669b31ac"
+TORCH_SHA = "12e01a1b2aa24a8b919bbd7bdd9a1a885168621aaa045027ef307db6d578c82d"
+
+
+def torch_needs_repack(versions, amd):
+    torch, = [i for i in amd if norm(i["metadata"]["name"]) == "torch"]
+    meta = torch["metadata"]
+    requirements = [r for r in map(Requirement, meta.get("requires_dist", []))
                     if norm(r.name) == "triton" and (not r.marker or r.marker.evaluate())]
     if all(versions["triton"] in r.specifier for r in requirements):
-        return versions
-    # Accept only this exact, published Torch companion for the reviewed stack.
-    companion = "3.9.0+git0a6e13e6.rocm10.3.0a20261124"
-    if (torch["version"] != "2.14.0+rocm10.3.0a20261124"
+        return False
+    if (meta["version"] != "2.14.0+rocm10.3.0a20261124"
             or versions["rocm"] != "10.3.0a20261124"
-            or versions["triton"] != "3.8.0+git669b31ac"
-            or not any(str(r.specifier) == "==" + companion for r in requirements)
-            or not all(companion in r.specifier for r in requirements)):
+            or versions["vllm"] != "0.32.1.dev0+g5df63a720.d20261124.rocm103"
+            or versions["triton"] != VLLM_TRITON
+            or len(requirements) != 1
+            or str(requirements[0].specifier) != "==" + TORCH_TRITON
+            or remote(torch)[2] != TORCH_SHA):
         fail(f"Review Torch requirements against Triton pin: {requirements}")
-    print(f"Using Torch-required Triton wheel {companion} for this profile", flush=True)
-    return {**versions, "triton": companion}
+    return True
+
+
+def repack_torch(path, out):
+    # Keep the distribution version intact: device wheels pin it exactly.
+    # A distinct wheel build tag identifies the metadata-only adaptation.
+    name, version, build_tag, _ = parse_wheel_filename(path.name)
+    if (name != "torch" or str(version) != "2.14.0+rocm10.3.0a20261124"
+            or build_tag or sha256(path) != TORCH_SHA):
+        fail("Unexpected Torch wheel for Triton adaptation")
+    with tempfile.TemporaryDirectory() as work:
+        run([sys.executable, "-m", "wheel", "unpack", path, "-d", work])
+        metadata, = Path(work).glob("*/*.dist-info/METADATA")
+        headers, sep, body = metadata.read_text().partition("\n\n")
+        lines = []
+        changed = 0
+        for line in headers.splitlines():
+            if line.startswith("Requires-Dist:"):
+                req = Requirement(line.split(":", 1)[1].strip())
+                if (norm(req.name) == "triton" and str(req.specifier) == "==" + TORCH_TRITON
+                        and (not req.marker or req.marker.evaluate())):
+                    req.specifier = Requirement("triton==" + VLLM_TRITON).specifier
+                    line = f"Requires-Dist: {req}"
+                    changed += 1
+            lines.append(line)
+        if changed != 1:
+            fail("Expected exactly one reviewed Torch Triton requirement")
+        metadata.write_text("\n".join(lines) + sep + body)
+        run([sys.executable, "-m", "wheel", "pack", metadata.parent.parent,
+             "--build-number", "1lemonade", "-d", out],
+            env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000"))
+        result, = out.glob("torch-*-1lemonade-*.whl")
+        return result
 
 
 def resolve(tmp, index, specs, *, amd_only=False):
@@ -164,8 +199,10 @@ def adapt(path, out, *, omni=False):
         return result
 
 
-def collect(items, tmp, out, omni_path, rocm_path=None):
+def collect(items, tmp, out, omni_path, rocm_path=None, torch_path=None):
     built = {"rocm": rocm_path, "vllm-omni": omni_path}
+    if torch_path is not None:
+        built["torch"] = torch_path
     packages = []
     for item in items:
         meta = item["metadata"]
@@ -306,7 +343,8 @@ def build(args, tmp, out):
     index = pins["torch_index"]
     rocm = build_rocm_meta(out, versions["rocm"])
     amd = resolve(tmp, index, amd_roots(versions, target), amd_only=True)
-    versions = wheel_versions(versions, amd)
+    repack = torch_needs_repack(versions, amd)
+    torch_path = None
     amd.extend(resolve(tmp, index, ["triton===" + versions["triton"]], amd_only=True))
     specs = [f"rocm[libraries,device-{target}] @ {rocm.resolve().as_uri()}"]
     for item in amd:
@@ -314,7 +352,11 @@ def build(args, tmp, out):
         if Version(item["metadata"]["version"]) != Version(versions[name]):
             fail(f"Unexpected AMD build for {name}: {url}")
         extra = f"[device-{target}]" if name in ("torch", "torchvision") else ""
-        specs.append(f"{name}{extra} @ {url}#sha256={digest}")
+        if name == "torch" and repack:
+            torch_path = repack_torch(fetch(url, digest, tmp, AMD), out)
+            specs.append(f"torch{extra} @ {torch_path.resolve().as_uri()}")
+        else:
+            specs.append(f"{name}{extra} @ {url}#sha256={digest}")
     omni = None
     if args.omni:
         asset = lock["omni"]
@@ -329,7 +371,7 @@ def build(args, tmp, out):
         gguf, = [p for p in lock["dependencies"] if p["name"] == "gguf"]
         specs += [safe_url(gguf["url"], PYPI) + "#sha256=" + require_hash(gguf["sha256"]),
                   "huggingface-hub>=1.26.0"]
-    packages = collect(resolve(tmp, index, specs), tmp, out, omni, rocm)
+    packages = collect(resolve(tmp, index, specs), tmp, out, omni, rocm, torch_path)
     validate(packages, target, versions, args.omni, False)
     py = install(tmp, out, packages)
     if args.gguf:
