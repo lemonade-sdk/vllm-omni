@@ -210,6 +210,7 @@ def record(location, digest, size):
 
 
 def local(path):
+    path = Path(path)
     return record(path.name, sha256(path), path.stat().st_size)
 
 

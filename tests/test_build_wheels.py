@@ -114,6 +114,25 @@ class WheelTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 w.collect([item], None, None, None)
 
+    def test_collect_vllm_copy_returns_string(self):
+        with tempfile.TemporaryDirectory() as work:
+            tmp = Path(work)
+            out = tmp / "out"
+            out.mkdir()
+            version = self.versions["vllm"]
+            wheel = tmp / f"vllm-{version}-cp314-cp314-linux_x86_64.whl"
+            wheel.write_bytes(b"fixture")
+            digest = w.sha256(wheel)
+            url = "https://rocm.frameworks-nightlies.amd.com/" + wheel.name
+            item = {"metadata": {"name": "vllm", "version": version},
+                    "download_info": {"url": url, "archive_info": {
+                        "hashes": {"sha256": digest}}}}
+            with patch.object(w, "fetch", return_value=wheel):
+                packages = w.collect([item], tmp, out, None)
+            self.assertEqual(packages, [w.local(out / wheel.name)])
+            self.assertEqual(packages[0]["sha256"], digest)
+            self.assertEqual((out / wheel.name).read_bytes(), b"fixture")
+
     def test_lock(self):
         pkg = w.record("demo-1-py3-none-any.whl", "a" * 64, 15)
         self.assertEqual(w.requirements([pkg], Path("/tmp")),
