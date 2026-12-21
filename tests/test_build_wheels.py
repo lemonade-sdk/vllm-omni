@@ -201,6 +201,24 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(w.collect([item], self.root, self.root, None,
                                    torch_path=result), [w.local(result)])
 
+    def test_torch_repack_repairs_stale_record_only_for_pinned_archive(self):
+        version = "2.14.0+rocm10.3.0a20261124"
+        source = self.fixture("torch", "Requires-Dist: triton==" + w.TORCH_TRITON, version)
+        modified = self.root / "modified"
+        modified.mkdir()
+        bad = modified / source.name
+        with zipfile.ZipFile(source) as original, zipfile.ZipFile(bad, "w") as archive:
+            for entry in original.infolist():
+                archive.writestr(entry, b"value = 2\n" if entry.filename == "torch.py"
+                                 else original.read(entry))
+        with self.assertRaises(RuntimeError):
+            w.repack_torch(bad, self.root)
+        with patch.object(w, "TORCH_SHA", w.sha256(bad)):
+            result = w.repack_torch(bad, self.root)
+        with zipfile.ZipFile(result) as archive:
+            self.assertEqual(archive.read("torch.py"), b"value = 2\n")
+        w.run([sys.executable, "-m", "wheel", "unpack", result, "-d", modified])
+
     def test_omni(self):
         source = self.fixture("vllm_omni", "Requires-Python: <3.14,>=3.11\n"
                               "Requires-Dist: openai-whisper>=1\nRequires-Dist: soundfile")

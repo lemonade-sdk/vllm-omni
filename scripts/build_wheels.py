@@ -1,5 +1,10 @@
 """Build one Linux ROCm wheel profile. Resolution happens only on the builder."""
 import argparse
+import base64
+import csv
+import hashlib
+import io
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 import os
 import platform
@@ -83,7 +88,36 @@ def repack_torch(path, out):
             or build_tag or sha256(path) != TORCH_SHA):
         fail("Unexpected Torch wheel for Triton adaptation")
     with tempfile.TemporaryDirectory() as work:
-        run([sys.executable, "-m", "wheel", "unpack", path, "-d", work])
+        # AMD's reviewed archive has stale internal RECORD hashes. The outer
+        # SHA256 above authenticates the exact input; never relax this for other
+        # wheels. Preserve all payload bytes and regenerate RECORD with wheel pack.
+        with zipfile.ZipFile(path) as archive:
+            entries = archive.infolist()
+            names = [entry.filename for entry in entries]
+            if len(names) != len(set(names)):
+                fail("Duplicate Torch archive member")
+            for entry in entries:
+                parts = entry.filename.rstrip("/").split("/")
+                if (any(part in ("", ".", "..") for part in parts)
+                        or "\\" in entry.filename or ":" in entry.filename
+                        or (entry.external_attr >> 16) & 0o170000 == 0o120000):
+                    fail(f"Unsafe Torch archive member: {entry.filename}")
+            record_name, = [n for n in names if n.endswith(".dist-info/RECORD")]
+            for row in csv.reader(io.StringIO(archive.read(record_name).decode("utf-8"))):
+                member, digest, size = row
+                if not digest:
+                    continue
+                algorithm, expected = digest.split("=", 1)
+                data = archive.read(member)
+                actual = base64.urlsafe_b64encode(hashlib.new(algorithm, data).digest()).decode().rstrip("=")
+                if actual != expected or (size and int(size) != len(data)):
+                    print(f"Reviewed AMD Torch RECORD mismatch: {member}", flush=True)
+            archive.extractall(work)
+        # wheel pack regenerates RECORD; the old signatures cannot remain valid.
+        info = Path(work) / record_name
+        for suffix in (".jws", ".p7s"):
+            info.with_name(info.name + suffix).unlink(missing_ok=True)
+
         metadata, = Path(work).glob("*/*.dist-info/METADATA")
         headers, sep, body = metadata.read_text().partition("\n\n")
         lines = []
@@ -104,6 +138,8 @@ def repack_torch(path, out):
              "--build-number", "1lemonade", "-d", out],
             env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000"))
         result, = out.glob("torch-*-1lemonade-*.whl")
+        with tempfile.TemporaryDirectory() as verify:
+            run([sys.executable, "-m", "wheel", "unpack", result, "-d", verify])
         return result
 
 
