@@ -1,0 +1,99 @@
+name: ROCm wheel profile
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: AMD GPU
+        type: choice
+        options: [gfx1151, gfx942, gfx950]
+        default: gfx1151
+      omni:
+        description: Include experimental Omni for Python 3.14
+        type: boolean
+        default: false
+      gguf:
+        description: Compile GGUF (needs a matching HIP development runner)
+        type: boolean
+        default: false
+      draft:
+        description: Prepare a draft prerelease with final URLs (main only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' || (!inputs.draft && !vars.VLLM_WHEEL_RUNNER)
+    runs-on: ${{ vars.VLLM_WHEEL_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 240
+    env:
+      TARGET: ${{ inputs.target }}
+      OMNI: ${{ inputs.omni }}
+      GGUF: ${{ inputs.gguf }}
+      DRAFT: ${{ inputs.draft }}
+      TAG: wheels-${{ inputs.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      MAX_JOBS: "4"
+    outputs:
+      tag: ${{ steps.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare isolated builder
+        run: |
+          tools="$RUNNER_TEMP/tools-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          python -m venv "$tools"
+          "$tools/bin/python" -m pip install uv==0.11.32
+          "$tools/bin/uv" venv --managed-python --python 3.14 "$tools/builder"
+          "$tools/bin/uv" pip install --python "$tools/builder/bin/python" \
+            pip==26.0.1 wheel==0.46.3 packaging==26.0
+          echo "$tools/bin" >> "$GITHUB_PATH"
+          echo "$tools/builder/bin" >> "$GITHUB_PATH"
+      - run: python -m unittest discover -s tests -p test_build_wheels.py -v
+      - name: Resolve, build and reinstall
+        id: build
+        run: |
+          set -euo pipefail
+          args=("$TARGET")
+          if [[ "$OMNI" == true ]]; then args+=(--omni); fi
+          if [[ "$GGUF" == true ]]; then
+            command -v hipcc
+            args+=(--gguf)
+          fi
+          if [[ "$DRAFT" == true ]]; then args+=(--release-tag "$TAG"); fi
+          python scripts/build_wheels.py "${args[@]}"
+          (cd dist/wheels && sha256sum -c SHA256SUMS)
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vllm-${{ inputs.target }}
+          path: dist/wheels/
+          compression-level: 0
+          if-no-files-found: error
+
+  draft:
+    if: inputs.draft && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: vllm-${{ inputs.target }}
+          path: assets
+      - name: Create a new draft only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          cd assets
+          sha256sum -c SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --prerelease --title "$TAG" --notes "Experimental. No GPU qualification." \
+            ./*.whl lemonade-profile.json requirements.lock SHA256SUMS
