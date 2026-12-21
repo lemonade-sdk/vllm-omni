@@ -219,6 +219,27 @@ class MetadataTests(unittest.TestCase):
             self.assertEqual(archive.read("torch.py"), b"value = 2\n")
         w.run([sys.executable, "-m", "wheel", "unpack", result, "-d", modified])
 
+    def test_quark_repack(self):
+        version = w.QUARK_VERSION
+        source = self.fixture("amd_quark", "Requires-Python: <3.14,>=3.11\n"
+                              "Requires-Dist: numpy", version)
+        with self.assertRaises(RuntimeError):
+            w.repack_quark(source, self.root)
+        with patch.object(w, "QUARK_SHA", w.sha256(source)):
+            result = w.repack_quark(source, self.root)
+        self.assertEqual(w.local(result)["version"], version)
+        self.assertIn("-1lemonade-", result.name)
+        with zipfile.ZipFile(source) as original, zipfile.ZipFile(result) as rebuilt:
+            self.assertEqual(original.read("amd_quark.py"), rebuilt.read("amd_quark.py"))
+            meta = rebuilt.read(f"amd_quark-{version}.dist-info/METADATA").decode()
+            self.assertIn("Requires-Python: >=3.11,<3.15", meta)
+            self.assertIn("Requires-Dist: numpy", meta)
+        item = {"metadata": {"name": "amd-quark", "version": version},
+                "download_info": {"url": result.as_uri(), "archive_info": {
+                    "hashes": {"sha256": w.sha256(result)}}}}
+        self.assertEqual(w.collect([item], self.root, self.root, None,
+                                   quark_path=result), [w.local(result)])
+
     def test_omni(self):
         source = self.fixture("vllm_omni", "Requires-Python: <3.14,>=3.11\n"
                               "Requires-Dist: openai-whisper>=1\nRequires-Dist: soundfile")

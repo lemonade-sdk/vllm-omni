@@ -143,6 +143,39 @@ def repack_torch(path, out):
         return result
 
 
+QUARK_VERSION = "0.12.post1"
+QUARK_URL = ("https://files.pythonhosted.org/packages/f5/39/"
+             "6cd824701dbe02d9bba809cab86a821f9b3b2bed071623b19b102c0659c2/"
+             "amd_quark-0.12.post1-py3-none-any.whl")
+QUARK_SHA = "00a786f59259ce4412d3183b861cbc4eb8535b152bf0f1dc7080adfd9e6b5ad6"
+
+
+def repack_quark(path, out):
+    from packaging.specifiers import SpecifierSet
+
+    name, version, build_tag, _ = parse_wheel_filename(path.name)
+    if (name != "amd-quark" or str(version) != QUARK_VERSION or build_tag
+            or sha256(path) != QUARK_SHA):
+        fail("Unexpected Quark wheel for Python adaptation")
+    with tempfile.TemporaryDirectory() as work:
+        run([sys.executable, "-m", "wheel", "unpack", path, "-d", work])
+        metadata, = Path(work).glob("*/*.dist-info/METADATA")
+        headers, sep, body = metadata.read_text().partition("\n\n")
+        lines = headers.splitlines()
+        matches = [i for i, line in enumerate(lines) if line.startswith("Requires-Python:")]
+        if len(matches) != 1 or SpecifierSet(lines[matches[0]].split(":", 1)[1].strip()) != SpecifierSet(">=3.11,<3.14"):
+            fail("Review Quark Python compatibility metadata")
+        lines[matches[0]] = "Requires-Python: >=3.11,<3.15"
+        metadata.write_text("\n".join(lines) + sep + body)
+        run([sys.executable, "-m", "wheel", "pack", metadata.parent.parent,
+             "--build-number", "1lemonade", "-d", out],
+            env=dict(os.environ, SOURCE_DATE_EPOCH="1700000000"))
+        result, = out.glob("amd_quark-*-1lemonade-*.whl")
+        with tempfile.TemporaryDirectory() as verify:
+            run([sys.executable, "-m", "wheel", "unpack", result, "-d", verify])
+        return result
+
+
 def resolve(tmp, index, specs, *, amd_only=False):
     report = tmp / "report.json"
     args = ["--index-url", NIGHTLY, "--extra-index-url", index.rstrip("/") + "/vllm/",
@@ -235,10 +268,12 @@ def adapt(path, out, *, omni=False):
         return result
 
 
-def collect(items, tmp, out, omni_path, rocm_path=None, torch_path=None):
+def collect(items, tmp, out, omni_path, rocm_path=None, torch_path=None, quark_path=None):
     built = {"rocm": rocm_path, "vllm-omni": omni_path}
     if torch_path is not None:
         built["torch"] = torch_path
+    if quark_path is not None:
+        built["amd-quark"] = quark_path
     packages = []
     for item in items:
         meta = item["metadata"]
@@ -393,6 +428,10 @@ def build(args, tmp, out):
             specs.append(f"torch{extra} @ {torch_path.resolve().as_uri()}")
         else:
             specs.append(f"{name}{extra} @ {url}#sha256={digest}")
+    if versions.get("amd-quark") != QUARK_VERSION:
+        fail("Review Quark adaptation for changed AMD lock")
+    quark = repack_quark(fetch(QUARK_URL, QUARK_SHA, tmp, PYPI), out)
+    specs.append(f"amd-quark @ {quark.resolve().as_uri()}")
     omni = None
     if args.omni:
         asset = lock["omni"]
@@ -407,7 +446,7 @@ def build(args, tmp, out):
         gguf, = [p for p in lock["dependencies"] if p["name"] == "gguf"]
         specs += [safe_url(gguf["url"], PYPI) + "#sha256=" + require_hash(gguf["sha256"]),
                   "huggingface-hub>=1.26.0"]
-    packages = collect(resolve(tmp, index, specs), tmp, out, omni, rocm, torch_path)
+    packages = collect(resolve(tmp, index, specs), tmp, out, omni, rocm, torch_path, quark)
     validate(packages, target, versions, args.omni, False)
     py = install(tmp, out, packages)
     if args.gguf:
